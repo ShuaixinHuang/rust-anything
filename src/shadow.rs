@@ -229,20 +229,22 @@ fn end_of_day(date: &str) -> Result<i64> {
     Ok((era * 146_097 + doe - 719_468 + 1) * 86_400)
 }
 
-const COPY_ARGS_TS: &str = r#"// structuredClone turns Node Buffers into plain Uint8Arrays. Clone references to
+const COPY_ARGS_TS: &str = r#"const types: typeof import('node:util').types = native && createRequire(import.meta.url)('node:util').types
+// structuredClone turns Node Buffers into plain Uint8Arrays. Clone references to
 // the Buffers along with the arguments so restoring them keeps shared views intact.
 function copyArgs(args: unknown[]): unknown[] {
   const buffers: Uint8Array[] = []
   const seen = new Set<object>()
   function visit(value: unknown): void {
-    if (value === null || typeof value !== 'object' || seen.has(value)) return
+    if (value === null || typeof value !== 'object' || seen.has(value) || types.isProxy(value)) return
     seen.add(value)
     if (ArrayBuffer.isView(value)) {
       if (globalThis.Buffer.isBuffer(value)) buffers.push(value)
-    } else if (value instanceof Map) {
-      for (const [key, item] of value) { visit(key); visit(item) }
-    } else if (value instanceof Set) {
-      for (const item of value) visit(item)
+    } else if (types.isMap(value)) {
+      // Like structuredClone, read the entries without calling user iterators.
+      Map.prototype.forEach.call(value, (item, key) => { visit(key); visit(item) })
+    } else if (types.isSet(value)) {
+      Set.prototype.forEach.call(value, visit)
     } else {
       // Leave getters to structuredClone so they run only once.
       for (const key of Object.keys(value)) visit(Object.getOwnPropertyDescriptor(value, key)?.value)
@@ -1769,7 +1771,16 @@ assert.equal(bytes[1], 2)
 assert.equal(s.shadowStats.calls, 1)
 assert.equal(s.shadowStats.mismatches, 0)
 s.bump({ bytes, replace: true })
-assert.equal(s.shadowStats.mismatches, 1)"#,
+assert.equal(s.shadowStats.mismatches, 1)
+// structuredClone rejects a proxy without inspecting its properties. The
+// original must still see the caller's bytes, untouched by the copy attempt.
+const data = Buffer.from([0, 1])
+const proxy = new Proxy({}, { ownKeys() { data[1]++; return [] } })
+const tags = new Set([1])
+tags[Symbol.iterator] = function () { data[1]++; return this.values() }
+s.bump({ bytes: data, tags, proxy })
+assert.equal(data[1], 2)
+assert.equal(s.shadowStats.calls, 2)"#,
             )
             .arg(&shadow.path)
             .current_dir(&root)
